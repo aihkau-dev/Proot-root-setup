@@ -23,26 +23,55 @@ show_banner() {
 
 # Guest setup function (Unified for all methods)
 setup_guest_env() {
-    log_info "Configuring guest environment for $SELECTED..."
+    log_info "Configuring guest environment for $SELECTED ($INSTALL_MODE)..."
+
+    # Helper for running commands in guest during setup
+    guest_run() {
+        if [ "$INSTALL_MODE" = "chroot" ]; then
+            su -c "chroot $FS_DIR /bin/sh -c \"$1\""
+        else
+            proot --link2symlink -0 -r "$FS_DIR" /bin/sh -c "$1"
+        fi
+    }
+
+    # Helper for writing files to guest
+    guest_write() {
+        local target="$1"
+        local content="$2"
+        if [ "$INSTALL_MODE" = "chroot" ]; then
+            printf "%s" "$content" | su -c "cat > $FS_DIR$target"
+        else
+            printf "%s" "$content" > "$FS_DIR$target"
+        fi
+    }
 
     # 1. Inject Banner
-    mkdir -p "$FS_DIR/etc"
-    cat > "$FS_DIR/etc/wikilow-banner" << 'EOF'
-
+    [ "$INSTALL_MODE" = "chroot" ] && su -c "mkdir -p $FS_DIR/etc" || mkdir -p "$FS_DIR/etc"
+    BANNER_TYPE="PROOT"
+    [ "$INSTALL_MODE" = "chroot" ] && BANNER_TYPE="CHROOT"
+    BANNER="
  +----------------------------------------------------------+
- |  W I K I L O W   P R O O T   I N S T A L L E R           |
+ |  W I K I L O W   $BANNER_TYPE   I N S T A L L E R           |
  |  Repository: https://github.com/Santuybe/                |
  +----------------------------------------------------------+
+"
+    guest_write "/etc/wikilow-banner" "$BANNER"
 
-EOF
-    if ! grep -q "wikilow-banner" "$FS_DIR/etc/profile" 2>/dev/null; then
-        echo "cat /etc/wikilow-banner" >> "$FS_DIR/etc/profile"
+    if [ "$INSTALL_MODE" = "chroot" ]; then
+        if ! su -c "grep -q 'wikilow-banner' $FS_DIR/etc/profile 2>/dev/null"; then
+            su -c "echo 'cat /etc/wikilow-banner' >> $FS_DIR/etc/profile"
+        fi
+    else
+        if ! grep -q "wikilow-banner" "$FS_DIR/etc/profile" 2>/dev/null; then
+            echo "cat /etc/wikilow-banner" >> "$FS_DIR/etc/profile"
+        fi
     fi
 
-    # 2. Hardware Mock
-    MOCK_DIR="$FS_DIR/etc/wikilow-mock"
-    mkdir -p "$MOCK_DIR"
-    cat > "$MOCK_DIR/cpuinfo" << 'EOF'
+    # 2. Hardware Mock (Proot only, Chroot uses real hardware info usually)
+    if [ "$INSTALL_MODE" = "proot" ]; then
+        MOCK_DIR="$FS_DIR/etc/wikilow-mock"
+        mkdir -p "$MOCK_DIR"
+        cat > "$MOCK_DIR/cpuinfo" << 'EOF'
 processor	: 0
 BogoMIPS	: 100.00
 Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimdfhm dit uscat ilrcpc flagm sb paca pacg dcpodp sv2
@@ -52,32 +81,94 @@ CPU variant	: 0x0
 CPU part	: 0xd03
 CPU revision	: 4
 EOF
-    cat > "$MOCK_DIR/meminfo" << 'EOF'
+        cat > "$MOCK_DIR/meminfo" << 'EOF'
 MemTotal:        8192000 kB
 MemFree:         4096000 kB
 MemAvailable:    5120000 kB
 Buffers:          200000 kB
 Cached:          1000000 kB
 EOF
-
-    # 3. Sudo stub (Only if not exists)
-    # Create storage mount points
-    mkdir -p "$FS_DIR/sdcard" "$FS_DIR/storage" "$FS_DIR/mnt" "$FS_DIR/host-rootfs"
-    # Also create /storage/emulated/0 if possible
-    mkdir -p "$FS_DIR/storage/emulated/0" 2>/dev/null || :
-
-    if [ ! -f "$FS_DIR/usr/bin/sudo" ]; then
-        mkdir -p "$FS_DIR/usr/bin"
-        printf "#!/bin/sh\nexec \"\$@\"\n" > "$FS_DIR/usr/bin/sudo"
-        chmod +x "$FS_DIR/usr/bin/sudo"
     fi
 
-    # 4. Root Storage Symlinks
-    mkdir -p "$FS_DIR/root"
-    ln -s /sdcard "$FS_DIR/root/storage" 2>/dev/null || :
-    ln -s /sdcard "$FS_DIR/root/sdcard" 2>/dev/null || :
+    # 3. Create storage mount points
+    if [ "$INSTALL_MODE" = "chroot" ]; then
+        su -c "mkdir -p $FS_DIR/sdcard $FS_DIR/storage $FS_DIR/mnt $FS_DIR/host-rootfs"
+    else
+        mkdir -p "$FS_DIR/sdcard" "$FS_DIR/storage" "$FS_DIR/mnt" "$FS_DIR/host-rootfs"
+    fi
 
-    # 5. Non-root User
+    # 4. Sudo stub (Only if not exists)
+    if [ "$INSTALL_MODE" = "chroot" ]; then
+        if ! su -c "test -f $FS_DIR/usr/bin/sudo"; then
+            su -c "mkdir -p $FS_DIR/usr/bin"
+            printf "#!/bin/sh\nexec \"\$@\"\n" | su -c "cat > $FS_DIR/usr/bin/sudo"
+            su -c "chmod +x $FS_DIR/usr/bin/sudo"
+        fi
+    else
+        if [ ! -f "$FS_DIR/usr/bin/sudo" ]; then
+            mkdir -p "$FS_DIR/usr/bin"
+            printf "#!/bin/sh\nexec \"\$@\"\n" > "$FS_DIR/usr/bin/sudo"
+            chmod +x "$FS_DIR/usr/bin/sudo"
+        fi
+    fi
+
+    # 5. System Monitor Setup
+    log_info "Setting up system monitor (tmux)..."
+
+    # Try to install tmux and dependencies inside guest
+    case "$SELECTED" in
+        ubuntu|debian|kali) guest_run "apt update && apt install -y tmux curl bc" ;;
+        alpine) guest_run "apk add tmux curl bc" ;;
+        archlinux) guest_run "pacman -Sy --noconfirm tmux curl bc" ;;
+        fedora) guest_run "dnf install -y tmux curl bc" ;;
+        void) guest_run "xbps-install -Sy tmux curl bc" ;;
+    esac
+
+    SYSINFO_SCRIPT='#!/bin/sh
+get_cpu() { grep "cpu " /proc/stat | awk "{usage=(\$2+\$4)*100/(\$2+\$4+\$5)} END {printf \"%.1f%%\", usage}"; }
+get_mem() { free -m | awk "/Mem:/ {printf \"%.0f/%.0fMB\", \$3, \$2}"; }
+get_temp() {
+    for f in /sys/class/thermal/thermal_zone*/temp; do
+        [ -f "$f" ] && read -r t < "$f" && printf "%.1f°C" "$(echo "scale=1; $t/1000" | bc)" && break
+    done
+}
+get_bat() {
+    for d in /sys/class/power_supply/*; do
+        if [ -f "$d/capacity" ]; then
+            read -r cap < "$d/capacity"
+            read -r stat < "$d/status"
+            printf "%d%%(%s)" "$cap" "$(echo "$stat" | cut -c1)"
+            break
+        fi
+    done
+}
+get_net() {
+    R1=$(awk "NR>2 && \$1 != \"lo:\" {sum+=\$2} END {print sum}" /proc/net/dev)
+    sleep 1
+    R2=$(awk "NR>2 && \$1 != \"lo:\" {sum+=\$2} END {print sum}" /proc/net/dev)
+    SPEED=$(( (R2 - R1) / 1024 ))
+    if [ "$SPEED" -gt 1024 ]; then
+        printf "%.1f MB/s" "$(echo "scale=1; $SPEED/1024" | bc)"
+    else
+        printf "%d KB/s" "$SPEED"
+    fi
+}
+echo "CPU:$(get_cpu) | RAM:$(get_mem) | TEMP:$(get_temp) | BAT:$(get_bat) | NET:$(get_net)"
+'
+    guest_write "/usr/local/bin/sysinfo.sh" "$SYSINFO_SCRIPT"
+    guest_run "chmod +x /usr/local/bin/sysinfo.sh"
+
+    TMUX_CONF='set -g status-position top
+set -g status-interval 2
+set -g status-right "#(/usr/local/bin/sysinfo.sh)"
+set -g status-right-length 100
+set -g status-left "[#S] "
+set -g status-bg black
+set -g status-fg white
+'
+    guest_write "/etc/tmux.conf" "$TMUX_CONF"
+
+    # 6. Non-root User
     echo ""
     log_quest "Create a non-root user (e.g. wikilow)? [y/N]: "
     read -r create_user
@@ -88,26 +179,29 @@ EOF
             log_info "Setting up user $UNAME..."
             # Detect internal shell
             INT_SHELL_GUEST="/bin/sh"
-            [ -x "$FS_DIR/bin/bash" ] && INT_SHELL_GUEST="/bin/bash"
+            if [ "$INSTALL_MODE" = "chroot" ]; then
+                su -c "test -x $FS_DIR/bin/bash" && INT_SHELL_GUEST="/bin/bash"
+            else
+                [ -x "$FS_DIR/bin/bash" ] && INT_SHELL_GUEST="/bin/bash"
+            fi
 
-            cat > "$FS_DIR/tmp/u.sh" << EOM
-U=\$1
+            U_SH="U=\$1
 S=$INT_SHELL_GUEST
 if command -v useradd >/dev/null; then
-    useradd -m -s "\$S" "\$U" 2>/dev/null || :
+    useradd -m -s \"\$S\" \"\$U\" 2>/dev/null || :
 else
-    adduser -D -s "\$S" "\$U" 2>/dev/null || :
+    adduser -D -s \"\$S\" \"\$U\" 2>/dev/null || :
 fi
-mkdir -p /home/"\$U" 2>/dev/null
-# Create a symlink to internal storage for easy access
-ln -s /sdcard /home/"\$U"/storage 2>/dev/null || :
-ln -s /sdcard /home/"\$U"/sdcard 2>/dev/null || :
-chown -R "\$U":"\$U" /home/"\$U" 2>/dev/null || :
+mkdir -p /home/\"\$U\" 2>/dev/null
+ln -s /sdcard /home/\"\$U\"/storage 2>/dev/null || :
+ln -s /sdcard /home/\"\$U\"/sdcard 2>/dev/null || :
+chown -R \"\$U\":\"\$U\" /home/\"\$U\" 2>/dev/null || :
 mkdir -p /etc/sudoers.d
-echo "\$U ALL=(ALL:ALL) ALL" > "/etc/sudoers.d/\$U" 2>/dev/null || :
-EOM
-            proot --link2symlink -0 -r "$FS_DIR" /bin/sh /tmp/u.sh "$UNAME"
-            rm -f "$FS_DIR/tmp/u.sh"
+echo \"\$U ALL=(ALL:ALL) ALL\" > \"/etc/sudoers.d/\$U\" 2>/dev/null || :
+"
+            guest_write "/tmp/u.sh" "$U_SH"
+            guest_run "sh /tmp/u.sh $UNAME"
+            guest_run "rm -f /tmp/u.sh"
             LAUNCH_USER="$UNAME"
         fi
     fi
@@ -151,22 +245,37 @@ log_quest "Choice [1-2]: "; read -r action_choice
 
 if [ "$action_choice" = "2" ]; then
     echo ""
-    echo "Installed (External):"
+    echo "Installed (Proot):"
     manual_list=$(ls -d *-fs 2>/dev/null | sed 's/-fs//')
     [ -z "$manual_list" ] && echo " (None)" || echo "$manual_list"
 
+    echo "Installed (Chroot):"
+    chroot_list=$(su -c "ls -d /data/local/chroot/*-fs 2>/dev/null" | sed 's|/data/local/chroot/||;s/-fs//')
+    [ -z "$chroot_list" ] && echo " (None)" || echo "$chroot_list"
+
     if $PD_INSTALLED; then
-        echo "Installed (Official):"
+        echo "Installed (Official Proot):"
         proot-distro list | grep "Status: installed" -B1 | grep "Alias:" | sed 's/.*Alias: //' || echo " (None)"
     fi
 
     echo ""
     log_quest "Enter distro name to uninstall: "; read -r REMOVE_DISTRO
     if [ -n "$REMOVE_DISTRO" ]; then
+        # Remove Proot
         if [ -d "${REMOVE_DISTRO}-fs" ]; then
-            log_quest "Remove external $REMOVE_DISTRO? [y/N]: "; read -r conf_rem
-            if [[ "$conf_rem" =~ ^[Yy]$ ]]; then rm -rf "${REMOVE_DISTRO}-fs" "${REMOVE_DISTRO}.sh"; log_info "External $REMOVE_DISTRO removed."; fi
+            log_quest "Remove Proot $REMOVE_DISTRO? [y/N]: "; read -r conf_rem
+            if [[ "$conf_rem" =~ ^[Yy]$ ]]; then rm -rf "${REMOVE_DISTRO}-fs" "${REMOVE_DISTRO}.sh"; log_info "Proot $REMOVE_DISTRO removed."; fi
         fi
+        # Remove Chroot
+        if su -c "test -d /data/local/chroot/${REMOVE_DISTRO}-fs"; then
+            log_quest "Remove Chroot $REMOVE_DISTRO? [y/N]: "; read -r conf_rem_ch
+            if [[ "$conf_rem_ch" =~ ^[Yy]$ ]]; then
+                su -c "rm -rf /data/local/chroot/${REMOVE_DISTRO}-fs"
+                rm -f "${REMOVE_DISTRO}-chroot.sh"
+                log_info "Chroot $REMOVE_DISTRO removed."
+            fi
+        fi
+        # Remove Official
         if $PD_INSTALLED; then
             if proot-distro list | grep -q "Alias: $REMOVE_DISTRO"; then
                 log_quest "Remove official $REMOVE_DISTRO? [y/N]: "; read -r conf_rem_pd
@@ -179,6 +288,22 @@ fi
 
 # INSTALL FLOW
 echo ""
+echo "Select Installation Mode:"
+echo " 1. Proot (No Root Required)"
+echo " 2. Chroot (Root Required)"
+log_quest "Choice [1-2]: "; read -r mode_choice
+
+INSTALL_MODE="proot"
+if [ "$mode_choice" = "2" ]; then
+    if ! su -c "id" >/dev/null 2>&1; then
+        log_err "Root access denied. Please grant root permission or use Proot mode."
+        exit 1
+    fi
+    INSTALL_MODE="chroot"
+    log_info "Chroot mode selected."
+fi
+
+echo ""
 echo "Available Distributions:"
 echo " 1. alpine  2. archlinux  3. debian  4. fedora  5. kali  6. ubuntu  7. void"
 log_quest "Select distro [1-7]: "; read -r choice
@@ -189,7 +314,7 @@ case "$choice" in
 esac
 
 METHOD="manual"
-if $PD_INSTALLED; then
+if [ "$INSTALL_MODE" = "proot" ] && $PD_INSTALLED; then
     IS_PD_INSTALLED=false
     proot-distro list | grep "Status: installed" -B1 | grep -q "Alias: $SELECTED" && IS_PD_INSTALLED=true
 
@@ -216,10 +341,18 @@ if [ "$METHOD" = "official" ]; then
     proot-distro list | grep "Status: installed" -B1 | grep -q "Alias: $SELECTED" || proot-distro install "$SELECTED"
     FS_DIR="/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/$SELECTED"
 else
-    FS_DIR="$HOME/${SELECTED}-fs"
-    if [ -d "$FS_DIR" ]; then
-        log_warn "$FS_DIR exists. Reinstall? [y/N]: "; read -r c
-        if [[ "$c" =~ ^[Yy]$ ]]; then rm -rf "$FS_DIR"; else exit 0; fi
+    if [ "$INSTALL_MODE" = "chroot" ]; then
+        FS_DIR="/data/local/chroot/${SELECTED}-fs"
+        if su -c "test -d $FS_DIR"; then
+            log_warn "Chroot $FS_DIR exists. Reinstall? [y/N]: "; read -r c
+            if [[ "$c" =~ ^[Yy]$ ]]; then su -c "rm -rf $FS_DIR"; else exit 0; fi
+        fi
+    else
+        FS_DIR="$HOME/${SELECTED}-fs"
+        if [ -d "$FS_DIR" ]; then
+            log_warn "Proot $FS_DIR exists. Reinstall? [y/N]: "; read -r c
+            if [[ "$c" =~ ^[Yy]$ ]]; then rm -rf "$FS_DIR"; else exit 0; fi
+        fi
     fi
 
     # Download
@@ -234,22 +367,42 @@ else
 
     log_info "Downloading rootfs..."
     wget "$URL" -O "${SELECTED}.tar.xz" || exit 1
-    mkdir -p "$FS_DIR"
-    log_info "Extracting..."
-    proot --link2symlink tar -xJf "${SELECTED}.tar.xz" -C "$FS_DIR" --exclude='dev' || :
 
-    # Hoisting logic: detect and fix nested rootfs structure
-    if [ "$(ls -1 "$FS_DIR" | wc -l)" -eq 1 ]; then
-        nested_path=$(find "$FS_DIR" -maxdepth 1 -type d | grep -v "^$FS_DIR$" | head -n 1)
-        if [ -n "$nested_path" ]; then
-            log_info "Correcting nested rootfs structure..."
-            mv "$nested_path"/* "$FS_DIR/" 2>/dev/null || :
-            mv "$nested_path"/.* "$FS_DIR/" 2>/dev/null || :
-            rmdir "$nested_path" 2>/dev/null || :
-        fi
+    if [ "$INSTALL_MODE" = "chroot" ]; then
+        su -c "mkdir -p $FS_DIR"
+        log_info "Extracting (Chroot mode)..."
+        su -c "tar -xJf ${SELECTED}.tar.xz -C $FS_DIR --exclude='dev' || :"
+    else
+        mkdir -p "$FS_DIR"
+        log_info "Extracting (Proot mode)..."
+        proot --link2symlink tar -xJf "${SELECTED}.tar.xz" -C "$FS_DIR" --exclude='dev' || :
     fi
 
-    printf "nameserver 8.8.8.8\n" > "$FS_DIR/etc/resolv.conf"
+    # Hoisting logic: detect and fix nested rootfs structure
+    if [ "$INSTALL_MODE" = "chroot" ]; then
+        # For chroot, we need to run these commands as root
+        if [ "$(su -c "ls -1 $FS_DIR | wc -l")" -eq 1 ]; then
+            nested_path=$(su -c "find $FS_DIR -maxdepth 1 -type d | grep -v \"^$FS_DIR$\" | head -n 1")
+            if [ -n "$nested_path" ]; then
+                log_info "Correcting nested rootfs structure..."
+                su -c "mv $nested_path/* $FS_DIR/ 2>/dev/null || :"
+                su -c "mv $nested_path/.* $FS_DIR/ 2>/dev/null || :"
+                su -c "rmdir $nested_path 2>/dev/null || :"
+            fi
+        fi
+        su -c "printf 'nameserver 8.8.8.8\n' > $FS_DIR/etc/resolv.conf"
+    else
+        if [ "$(ls -1 "$FS_DIR" | wc -l)" -eq 1 ]; then
+            nested_path=$(find "$FS_DIR" -maxdepth 1 -type d | grep -v "^$FS_DIR$" | head -n 1)
+            if [ -n "$nested_path" ]; then
+                log_info "Correcting nested rootfs structure..."
+                mv "$nested_path"/* "$FS_DIR/" 2>/dev/null || :
+                mv "$nested_path"/.* "$FS_DIR/" 2>/dev/null || :
+                rmdir "$nested_path" 2>/dev/null || :
+            fi
+        fi
+        printf "nameserver 8.8.8.8\n" > "$FS_DIR/etc/resolv.conf"
+    fi
     rm -f "${SELECTED}.tar.xz"
 fi
 
@@ -262,34 +415,118 @@ L_HOME="/root"; [ "$L_USER" != "root" ] && L_HOME="/home/$L_USER"
 
 # Detect shell for launcher
 INT_SHELL="/bin/sh"
-[ -x "$FS_DIR/bin/bash" ] && INT_SHELL="/bin/bash"
+if [ "$INSTALL_MODE" = "chroot" ]; then
+    su -c "test -x $FS_DIR/bin/bash" && INT_SHELL="/bin/bash"
+else
+    [ -x "$FS_DIR/bin/bash" ] && INT_SHELL="/bin/bash"
+fi
 
-cat > "${SELECTED}.sh" << EOF
+if [ "$INSTALL_MODE" = "chroot" ]; then
+    LAUNCHER_NAME="${SELECTED}-chroot.sh"
+    cat > "$LAUNCHER_NAME" << EOF
 #!/data/data/com.termux/files/usr/bin/bash
-cd "\$(dirname "\$0")"
+# Chroot Launcher for $SELECTED
+FS_DIR="$FS_DIR"
+L_USER="$L_USER"
+L_HOME="$L_HOME"
+INT_SHELL="$INT_SHELL"
+
+# Mount Function
+do_mount() {
+    su -c "
+        mkdir -p \$FS_DIR/dev \$FS_DIR/proc \$FS_DIR/sys \$FS_DIR/dev/pts \$FS_DIR/sdcard \$FS_DIR/host-rootfs
+        mount -o bind /dev \$FS_DIR/dev
+        mount -o bind /dev/pts \$FS_DIR/dev/pts
+        mount -t proc proc \$FS_DIR/proc
+        mount -t sysfs sysfs \$FS_DIR/sys
+        mount -o bind / \$FS_DIR/host-rootfs
+        # Internal Storage
+        mount -o bind /sdcard \$FS_DIR/sdcard
+        # External Storage Detection
+        for ext in /storage/*; do
+            if [[ \"\\\$ext\" =~ /[0-9A-Z]{4}-[0-9A-Z]{4} ]]; then
+                mkdir -p \"\$FS_DIR/storage/\\\$(basename \"\\\$ext\")\"
+                mount -o bind \"\\\$ext\" \"\$FS_DIR/storage/\\\$(basename \"\\\$ext\")\"
+            fi
+        done
+    "
+}
+
+# Unmount Function
+do_unmount() {
+    su -c "
+        umount -l \$FS_DIR/dev/pts 2>/dev/null
+        umount -l \$FS_DIR/dev 2>/dev/null
+        umount -l \$FS_DIR/proc 2>/dev/null
+        umount -l \$FS_DIR/sys 2>/dev/null
+        umount -l \$FS_DIR/host-rootfs 2>/dev/null
+        umount -l \$FS_DIR/sdcard 2>/dev/null
+        for m in \$FS_DIR/storage/*; do umount -l \"\\\$m\" 2>/dev/null; done
+    "
+}
+
+trap do_unmount EXIT
+do_mount
+
+# Check for tmux
+GUEST_TMUX="/usr/bin/tmux"
+su -c "test -x \$FS_DIR/usr/bin/tmux" || GUEST_TMUX="/bin/tmux"
+
+if su -c "test -x \$FS_DIR\$GUEST_TMUX"; then
+    LAUNCH_CMD="\$GUEST_TMUX new-session -A -s wikilow \$INT_SHELL --login"
+else
+    LAUNCH_CMD="\$INT_SHELL --login"
+fi
+
+if [ "\$L_USER" = "root" ]; then
+    su -c "chroot \$FS_DIR /usr/bin/env -i HOME=\$L_HOME TERM=\$TERM USER=\$L_USER LANG=C.UTF-8 \$LAUNCH_CMD"
+else
+    su -c "chroot \$FS_DIR /usr/bin/env -i HOME=\$L_HOME TERM=\$TERM USER=\$L_USER LANG=C.UTF-8 su - \$L_USER -c \"\$LAUNCH_CMD\""
+fi
+EOF
+else
+    LAUNCHER_NAME="${SELECTED}.sh"
+    cat > "$LAUNCHER_NAME" << EOF
+#!/data/data/com.termux/files/usr/bin/bash
+# Proot Launcher for $SELECTED
+FS_DIR="$FS_DIR"
+L_USER="$L_USER"
+L_HOME="$L_HOME"
+INT_SHELL="$INT_SHELL"
+
 unset LD_PRELOAD
 # Binds
 MOCK=""
-[ -d "$FS_DIR/etc/wikilow-mock" ] && MOCK="-b $FS_DIR/etc/wikilow-mock/cpuinfo:/proc/cpuinfo -b $FS_DIR/etc/wikilow-mock/meminfo:/proc/meminfo"
+[ -d "\$FS_DIR/etc/wikilow-mock" ] && MOCK="-b \$FS_DIR/etc/wikilow-mock/cpuinfo:/proc/cpuinfo -b \$FS_DIR/etc/wikilow-mock/meminfo:/proc/meminfo"
 
+# Storage Binds
 STORAGE="-b /sdcard -b /storage -b /mnt -b /:/host-rootfs"
 
-# Ensure home exists for user
-[ "$L_USER" != "root" ] && [ ! -d "$FS_DIR$L_HOME" ] && mkdir -p "$FS_DIR$L_HOME"
+# Check for tmux
+GUEST_TMUX="/usr/bin/tmux"
+[ ! -x "\$FS_DIR/usr/bin/tmux" ] && GUEST_TMUX="/bin/tmux"
+
+if [ -x "\$FS_DIR\$GUEST_TMUX" ]; then
+    CMD="\$GUEST_TMUX new-session -A -s wikilow \$INT_SHELL --login"
+else
+    CMD="\$INT_SHELL --login"
+fi
 
 # Check for env binary
 GUEST_ENV="/usr/bin/env"
-[ ! -x "$FS_DIR/usr/bin/env" ] && GUEST_ENV="/bin/env"
+[ ! -x "\$FS_DIR/usr/bin/env" ] && GUEST_ENV="/bin/env"
 
-if [ -x "$FS_DIR$GUEST_ENV" ]; then
-    LAUNCH_CMD="$GUEST_ENV -i HOME=$L_HOME PATH=/usr/local/sbin:/usr/local/bin:/bin:/usr/bin:/sbin:/usr/sbin:/usr/games:/usr/local/games TERM=\$TERM USER=$L_USER LANG=C.UTF-8"
+if [ -x "\$FS_DIR\$GUEST_ENV" ]; then
+    LAUNCH_CMD="\$GUEST_ENV -i HOME=\$L_HOME PATH=/usr/local/sbin:/usr/local/bin:/bin:/usr/bin:/sbin:/usr/sbin:/usr/games:/usr/local/games TERM=\$TERM USER=\$L_USER LANG=C.UTF-8"
 else
     LAUNCH_CMD=""
 fi
 
-command="proot --link2symlink -0 -r $FS_DIR \$MOCK \$STORAGE -b /dev -b /proc -b /sys -b /data/data/com.termux -w $L_HOME $LAUNCH_CMD $INT_SHELL --login"
+command="proot --link2symlink -0 -r \$FS_DIR \$MOCK \$STORAGE -b /dev -b /proc -b /sys -b /data/data/com.termux -w \$L_HOME \$LAUNCH_CMD \$CMD"
 if [ -z "\$1" ]; then exec \$command; else \$command -c "\$@"; fi
 EOF
-chmod +x "${SELECTED}.sh"
-command -v termux-fix-shebang >/dev/null && termux-fix-shebang "${SELECTED}.sh"
-log_info "Done. Run ./${SELECTED}.sh"
+fi
+
+chmod +x "$LAUNCHER_NAME"
+command -v termux-fix-shebang >/dev/null && termux-fix-shebang "$LAUNCHER_NAME"
+log_info "Done. Run ./$LAUNCHER_NAME"
